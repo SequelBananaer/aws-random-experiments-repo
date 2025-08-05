@@ -1,0 +1,217 @@
+import json
+import time
+import boto3
+import os
+import pymupdf
+import logging
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# Constants
+OUTPUT_S3_BUCKET = os.environ.get('OUTPUT_S3_BUCKET')
+CONFIDENCE_THRESHOLD = 85.0
+DPI = 200
+TEMP_DIR = '/tmp'
+EXHIBIT_QUERY = 'What is the EXHIBIT SUBJECT?'
+AMOUNT_QUERIES = [
+    'What is the charge amount?',
+    'What is the total billed amount?',
+    'Charge amount?'
+]
+EOB_KEYWORD = 'eob'
+S3_OBJECTS = {
+    'BUCKET': 'bucket',
+    'KEY': 'key'
+}
+BLOCK_TYPES = {
+    'QUERY': 'QUERY',
+    'QUERY_RESULT': 'QUERY_RESULT'
+}
+RELATIONSHIP_TYPES = {
+    'ANSWER': 'ANSWER'
+}
+FEATURE_TYPES = {
+    'QUERIES': 'QUERIES',
+    'FORMS': 'FORMS'
+}
+
+# AWS clients
+textract = boto3.client('textract')
+s3 = boto3.client('s3')
+
+def extract_query_result(blocks, target_query, page_num, confidence_threshold=CONFIDENCE_THRESHOLD):
+    """
+    Generic function to extract query results with confidence prioritization.
+    Returns the best result above threshold, or highest confidence if none meet threshold.
+    """
+    best_result = None
+    best_confidence = -1.0
+    block_map = {block['Id']: block for block in blocks}
+
+    for block in blocks:
+        if block['BlockType'] == BLOCK_TYPES['QUERY'] and block['Query']['Text'] == target_query:
+            logger.debug(f"Found query: '{target_query}' on page {page_num}")
+
+            for relationship in block.get('Relationships', []):
+                if relationship['Type'] == RELATIONSHIP_TYPES['ANSWER']:
+                    for answer_id in relationship['Ids']:
+                        answer_block = block_map.get(answer_id)
+                        if answer_block and answer_block['BlockType'] == BLOCK_TYPES['QUERY_RESULT']:
+                            value = answer_block['Text']
+                            confidence = float(answer_block.get('Confidence', 0.0))
+                            logger.debug(f"Found result: '{value}' with confidence {confidence} on page {page_num}")
+
+                            if confidence >= confidence_threshold:
+                                return {
+                                    'query': target_query,
+                                    'value': value,
+                                    'confidence': round(confidence, 2),
+                                    'page_number': page_num
+                                }
+                            elif confidence > best_confidence:
+                                best_confidence = confidence
+                                best_result = {
+                                    'query': target_query,
+                                    'value': value,
+                                    'confidence': round(confidence, 2),
+                                    'page_number': page_num
+                                }
+    return best_result if best_result else {}
+
+def is_eob_document(blocks, page_num):
+    """
+    Check if document is identified as EOB based on exhibit query result.
+    """
+    result = extract_query_result(blocks, EXHIBIT_QUERY, page_num)
+    if result and 'value' in result and EOB_KEYWORD in result['value'].lower():
+        logger.info(f"EOB identified on page {page_num}: {result['value']}")
+        return True
+    logger.debug(f"No EOB found on page {page_num}")
+    return False
+
+def process_page_image(page, page_num, file_base_name):
+    """
+    Convert page to image and upload to S3.
+    Returns the S3 key of the uploaded image.
+    """
+    pix = page.get_pixmap(dpi=DPI)
+    image_filename = f"{file_base_name}_page_{page_num}.png"
+    image_path = f"{TEMP_DIR}/{image_filename}"
+    
+    pix.save(image_path)
+    
+    s3_key = f"extracted-images/{file_base_name}/{image_filename}"
+    s3.upload_file(image_path, OUTPUT_S3_BUCKET, s3_key)
+    
+    os.remove(image_path)
+    return s3_key
+
+def analyze_document_for_queries(image_s3_key, queries, feature_types=None):
+    """
+    Analyze document with Textract for specific queries.
+    """
+    if feature_types is None:
+        feature_types = [FEATURE_TYPES['QUERIES']]
+    
+    return textract.analyze_document(
+        Document={
+            'S3Object': {
+                'Bucket': OUTPUT_S3_BUCKET,
+                'Name': image_s3_key
+            }
+        },
+        FeatureTypes=feature_types,
+        QueriesConfig={'Queries': queries}
+    )
+
+def lambda_handler(event, context):
+    """
+    Main Lambda handler for processing PDF documents with Textract.
+    """
+    temp_pdf_path = f"{TEMP_DIR}/input.pdf"
+    extracted_results = []
+    uploaded_images = []
+    eob_pages = {}
+
+    # Extract S3 event details
+    s3_bucket = event['Records'][0]['s3'][S3_OBJECTS['BUCKET']]['name']
+    s3_key = event['Records'][0]['s3']['object'][S3_OBJECTS['KEY']]
+    file_base_name = os.path.splitext(os.path.basename(s3_key))[0]
+
+    try:
+        # Download and open PDF
+        s3.download_file(s3_bucket, s3_key, temp_pdf_path)
+        doc = pymupdf.open(temp_pdf_path)
+
+        for page_num in range(doc.page_count):
+            page = doc.load_page(page_num)
+            
+            # Process page image
+            image_s3_key = process_page_image(page, page_num, file_base_name)
+            uploaded_images.append(f"s3://{OUTPUT_S3_BUCKET}/{image_s3_key}")
+
+            # Stage 1: Check for EOB
+            logger.info(f"Processing page {page_num}: Checking for EOB")
+            try:
+                exhibit_response = analyze_document_for_queries(
+                    image_s3_key, 
+                    [{'Text': EXHIBIT_QUERY}]
+                )
+                eob_pages[page_num] = is_eob_document(exhibit_response['Blocks'], page_num)
+            except Exception as e:
+                logger.error(f"Error analyzing page {page_num} for EOB: {e}")
+                eob_pages[page_num] = False
+
+            # Stage 2: Extract amount if EOB identified
+            if eob_pages.get(page_num):
+                logger.info(f"Extracting amount from EOB page {page_num}")
+                try:
+                    amount_queries = [{'Text': query} for query in AMOUNT_QUERIES]
+                    amount_response = analyze_document_for_queries(
+                        image_s3_key,
+                        amount_queries,
+                        [FEATURE_TYPES['FORMS'], FEATURE_TYPES['QUERIES']]
+                    )
+                    
+                    # Try each query until we find a result
+                    for query in AMOUNT_QUERIES:
+                        result = extract_query_result(amount_response['Blocks'], query, page_num)
+                        if result:
+                            result['processed_image_s3_key'] = image_s3_key
+                            extracted_results.append(result)
+                            logger.info(f"Extracted amount on page {page_num}: {result['value']}")
+                            break
+                    else:
+                        logger.info(f"No amount found on page {page_num}")
+                        
+                except Exception as e:
+                    logger.error(f"Error extracting amount from page {page_num}: {e}")
+            else:
+                logger.debug(f"Skipping amount extraction for non-EOB page {page_num}")
+
+        doc.close()
+
+        return {
+            'statusCode': 200,
+            'body': 'PDF processing completed successfully',
+            's3Bucket': s3_bucket,
+            's3Key': s3_key,
+            'imagesUploaded': uploaded_images,
+            'eobIdentifiedPages': eob_pages,
+            'extractedResults': extracted_results
+        }
+
+    except Exception as e:
+        logger.error(f"Error processing PDF {s3_key}: {e}", exc_info=True)
+        return {
+            'statusCode': 500,
+            'body': f'Error processing PDF: {str(e)}',
+            's3Bucket': s3_bucket,
+            's3Key': s3_key
+        }
+    finally:
+        # Cleanup temporary files
+        if os.path.exists(temp_pdf_path):
+            os.remove(temp_pdf_path)
+
